@@ -5,6 +5,7 @@ const multer = require("multer");
 const path = require("path");
 const fs = require("fs");
 const { logActivity, getEntityHistory, attachCreatedUpdatedBy } = require("./dashboard");
+const { onAttendanceCheckIn, onAttendanceCheckOut } = require("./location");
 
 // ─── Upload Directory Setup ───────────────────────────────────────────────────
 const uploadDir = path.join(__dirname, "../../uploads/attendance");
@@ -241,6 +242,9 @@ router.post("/", async (req, res) => {
     );
 
     res.status(201).json(result.rows[0]);
+
+    // Start live location tracking for this session (never blocks attendance).
+    onAttendanceCheckIn(result.rows[0]);
 
     logActivity({
       action: "created",
@@ -949,6 +953,9 @@ router.put("/checkout/:id", async (req, res) => {
     );
 
     res.json(result.rows[0]);
+
+    // Stop live location tracking for this session (never blocks attendance).
+    if (result.rows[0]) onAttendanceCheckOut(result.rows[0]);
 
     logActivity({
       action: "checked_out",

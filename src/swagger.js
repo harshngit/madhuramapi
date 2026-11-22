@@ -20,13 +20,15 @@ const options = {
 			},
 		],
 		components: {
-			// securitySchemes: {
-			// 	bearerAuth: {
-			// 		type: "http",
-			// 		scheme: "bearer",
-			// 		bearerFormat: "JWT",
-			// 	},
-			// },
+			// Used by endpoints that require a login token (e.g. /api/location).
+			// No global "security" is set, so other endpoints are unaffected.
+			securitySchemes: {
+				bearerAuth: {
+					type: "http",
+					scheme: "bearer",
+					bearerFormat: "JWT",
+				},
+			},
 		},
 	},
 	apis: ["./src/routes/*.js"], // it will read swagger comments from route files

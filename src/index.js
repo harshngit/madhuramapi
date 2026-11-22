@@ -43,6 +43,7 @@ const hiranandaniInvoiceRoutes = require("./routes/hiranandani_invoice");
 const billingRoutes          = require("./routes/billing");
 const signatureRoutes        = require("./routes/signatures");
 const notificationRoutes     = require("./routes/notifications");
+const { router: locationRoutes, locationWsHandler, startLocationCrons } = require("./routes/location");
 
 // Dashboard + Activity + WebSocket
 const { router: dashboardRouter, wsHandler } = require("./routes/dashboard");
@@ -141,6 +142,7 @@ app.use("/api/hiranandani-invoice", hiranandaniInvoiceRoutes);
 app.use("/api/billing",           billingRoutes);
 app.use("/api/signatures",        signatureRoutes);
 app.use("/api/notifications",     notificationRoutes);
+app.use("/api/location",          locationRoutes);
 
 // Dashboard + Activityroutes
 app.use("/api/dashboard", dashboardRouter);
@@ -153,14 +155,35 @@ app.use((req, res) => {
 // ─── Create HTTP server (needed for WebSocket to share same port) ─────────────
 const server = http.createServer(app);
 
-// ─── WebSocket server on /ws/activity ────────────────────────────────────────
-const wss = new WebSocketServer({ server, path: "/ws/activity" });
-wss.on("connection", wsHandler);
-console.log("WebSocket server ready at ws://localhost:<port>/ws/activity");
+// ─── WebSocket servers ───────────────────────────────────────────────────────
+// Two socket servers share the HTTP server, so upgrades are routed by path here
+// (attaching both with { server, path } would make each reject the other's path).
+//   /ws/activity — activity feed (NEW_ACTIVITY, NEW_NOTIFICATION)
+//   /ws/location — live staff locations; viewers must authenticate first
+const activityWss = new WebSocketServer({ noServer: true });
+activityWss.on("connection", wsHandler);
+const locationWss = new WebSocketServer({ noServer: true });
+locationWss.on("connection", locationWsHandler);
+
+server.on("upgrade", (req, socket, head) => {
+  let pathname = "";
+  try {
+    pathname = new URL(req.url, "http://localhost").pathname;
+  } catch (_) {}
+  const target = pathname === "/ws/activity" ? activityWss : pathname === "/ws/location" ? locationWss : null;
+  if (!target) {
+    socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  target.handleUpgrade(req, socket, head, (ws) => target.emit("connection", ws, req));
+});
+console.log("WebSocket servers ready at ws://localhost:<port>/ws/activity and /ws/location");
 
 // ─── Start ────────────────────────────────────────────────────────────────────
 const port = process.env.PORT ? Number(process.env.PORT) : 3000;
 server.listen(port, () => {
   console.log(`Server running on port ${port}`);
   startAttendanceCrons();
+  startLocationCrons();
 });
