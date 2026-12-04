@@ -112,6 +112,129 @@ await stampInventoryChain(client, inventory_id, dc_id);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// HELPER: bring inventory in line with an edited DC
+// ─────────────────────────────────────────────────────────────────────────────
+// A DC stocks each item into an inventory row of its own (same name + source_dc_id).
+// When the DC is edited, the stock this DC has actually put in so far (its own
+// "dc" movements) is compared with the edited quantities, and the difference is
+// recorded as a stock in/out. Comparing with the movements rather than the old
+// DC items also catches up edits made before this existed.
+class InventoryAdjustmentError extends Error {}
+
+const dcItemName = (item) => item?.name || item?.description || "Unnamed Item";
+
+async function reconcileDCInventory(client, {
+  dc_id,
+  challan_number,
+  po_id,
+  project_id,
+  project_name,
+  items,
+  performed_by,
+  performed_by_name,
+}) {
+  // Target quantity per inventory name (lines with the same name share one row).
+  const targets = new Map();
+  const firstItemByName = new Map();
+  for (const item of Array.isArray(items) ? items : []) {
+    const name = dcItemName(item);
+    const qty = Math.max(0, Number(item?.quantity) || 0);
+    targets.set(name, (targets.get(name) || 0) + qty);
+    if (!firstItemByName.has(name)) firstItemByName.set(name, item);
+  }
+
+  // Stock this DC has put in so far, per inventory row.
+  const stockedRes = await client.query(
+    `SELECT i.inventory_id, i.name, COALESCE(i.current_quantity, 0) AS current_quantity,
+            COALESCE(SUM(CASE m.movement_type WHEN 'in' THEN m.quantity
+                                              WHEN 'out' THEN -m.quantity
+                                              ELSE 0 END), 0) AS stocked
+       FROM inventories i
+       LEFT JOIN inventory_movements m
+              ON m.inventory_id = i.inventory_id
+             AND m.source_type = 'dc'
+             AND m.source_id::text = $1::text
+      WHERE i.source_dc_id::text = $1::text
+      GROUP BY i.inventory_id, i.name, i.current_quantity
+      ORDER BY i.inventory_id`,
+    [dc_id]
+  );
+  const rowsByName = new Map();
+  for (const row of stockedRes.rows) {
+    if (!rowsByName.has(row.name)) rowsByName.set(row.name, row);
+  }
+
+  const names = new Set([...targets.keys(), ...rowsByName.keys()]);
+  const adjustments = [];
+
+  for (const name of names) {
+    const target = targets.get(name) || 0;
+    const row = rowsByName.get(name);
+    const stocked = row ? Number(row.stocked) || 0 : 0;
+    const delta = target - stocked;
+    if (Math.abs(delta) < 1e-9) continue;
+
+    if (delta < 0) {
+      if (!row) continue;
+      const available = Number(row.current_quantity) || 0;
+      if (-delta > available + 1e-9) {
+        throw new InventoryAdjustmentError(
+          `Cannot reduce "${name}" on this challan by ${-delta}: only ${available} of it is still in stock ` +
+          `(the rest has already been issued or used).`
+        );
+      }
+    }
+
+    let inventory_id = row?.inventory_id;
+    if (!inventory_id) {
+      const item = firstItemByName.get(name) || {};
+      const ins = await client.query(
+        `INSERT INTO inventories
+           (name, quantity, current_quantity, price, units, width, height,
+            stockin, billing, project_id,
+            source_dc_id, source_po_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,TRUE,FALSE,$8,$9,$10)
+         RETURNING inventory_id`,
+        [
+          name, 0, 0,
+          Number(item.price) || 0,
+          item.unit || item.units || null,
+          Number(item.width) || null,
+          Number(item.height) || Number(item.length) || null,
+          project_id || null,
+          dc_id, po_id || null,
+        ]
+      );
+      inventory_id = ins.rows[0].inventory_id;
+      await stampInventoryChain(client, inventory_id, dc_id);
+    }
+
+    await client.query(
+      "UPDATE inventories SET quantity = GREATEST(COALESCE(quantity, 0) + $1, 0) WHERE inventory_id = $2",
+      [delta, inventory_id]
+    );
+
+    await recordMovement(client, {
+      inventory_id,
+      movement_type: delta > 0 ? "in" : "out",
+      quantity:      Math.abs(delta),
+      source_type:   "dc",
+      source_id:     dc_id,
+      source_ref:    challan_number,
+      project_id,
+      project_name,
+      notes:         `Delivery Challan ${challan_number} edited: quantity ${stocked} → ${target}`,
+      performed_by,
+      performed_by_name,
+    });
+
+    adjustments.push({ inventory_id, name, from: stocked, to: target });
+  }
+
+  return adjustments;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // POST /api/dc/upload
 // ─────────────────────────────────────────────────────────────────────────────
 /**
@@ -636,9 +759,14 @@ router.get("/:id", async (req, res) => {
  *               user_name:         { type: string }
  *     responses:
  *       200:
- *         description: Updated
+ *         description: |
+ *           Updated. If the DC was stocked into inventory and `items` was sent, each item's
+ *           stock is adjusted to the edited quantity (a stock in or out recorded against this DC);
+ *           `inventory_adjustments` lists what changed.
  *       404:
  *         description: Not found
+ *       409:
+ *         description: A quantity was reduced by more than is still in stock (already issued or used); nothing was saved
  */
 router.put("/:id", async (req, res) => {
   const { id } = req.params;
@@ -648,13 +776,18 @@ router.put("/:id", async (req, res) => {
     items, challan_date, work_order_number, order_date,
   } = req.body;
 
+  const client = await pool.connect();
   try {
-    const existRes = await pool.query(
-      "SELECT * FROM delivery_challans WHERE dc_id=$1",
+    await client.query("BEGIN");
+
+    const existRes = await client.query(
+      "SELECT * FROM delivery_challans WHERE dc_id=$1 FOR UPDATE",
       [id]
     );
-    if (existRes.rows.length === 0)
+    if (existRes.rows.length === 0) {
+      await client.query("ROLLBACK");
       return res.status(404).json({ error: "Delivery Challan not found" });
+    }
 
     const cur = existRes.rows[0];
     const next_po_id   = po_id   !== undefined ? po_id   : cur.po_id;
@@ -662,7 +795,7 @@ router.put("/:id", async (req, res) => {
 
     let total_po_items = cur.total_po_items;
     if (next_po_id) {
-      const poRes = await pool.query(
+      const poRes = await client.query(
         "SELECT jsonb_array_length(items) AS cnt FROM pos WHERE po_id=$1",
         [next_po_id]
       );
@@ -673,7 +806,7 @@ router.put("/:id", async (req, res) => {
     const status = total_po_items !== null && total_po_items === total_challan_items
       ? "completed" : "incomplete";
 
-    const result = await pool.query(
+    const result = await client.query(
       `UPDATE delivery_challans SET
          project_id          = COALESCE($1,  project_id),
          po_id               = COALESCE($2,  po_id),
@@ -699,18 +832,42 @@ router.put("/:id", async (req, res) => {
         invoice_number || null, invoice_upload || null, id,
       ]
     );
+    const dc = result.rows[0];
 
-    res.json(result.rows[0]);
+    // Keep stock in line with the edited quantities (only for DCs that were stocked in).
+    let inventory_adjustments = [];
+    if (cur.inventory_synced && Array.isArray(items)) {
+      inventory_adjustments = await reconcileDCInventory(client, {
+        dc_id:             dc.dc_id,
+        challan_number:    dc.challan_number,
+        po_id:             dc.po_id,
+        project_id:        dc.project_id,
+        project_name:      req.body.project_name || null,
+        items,
+        performed_by:      req.body.user_id   || null,
+        performed_by_name: req.body.user_name || null,
+      });
+    }
+
+    await client.query("COMMIT");
+
+    res.json({ ...dc, inventory_adjustments });
 
     logActivity({
       action: "updated", entity_type: "delivery_challan",
-      entity_id: id, entity_name: result.rows[0].challan_number,
+      entity_id: id, entity_name: dc.challan_number,
       performed_by: req.body.user_id || null, performed_by_name: req.body.user_name || null,
-      project_id: result.rows[0].project_id, meta: { updates: req.body },
+      project_id: dc.project_id, meta: { updates: req.body, inventory_adjustments },
     });
   } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    if (err instanceof InventoryAdjustmentError) {
+      return res.status(409).json({ error: err.message });
+    }
     console.error("Error updating DC:", err);
     res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
   }
 });
 
