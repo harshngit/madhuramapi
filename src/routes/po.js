@@ -1,4 +1,5 @@
 const express = require("express");
+const { QuantityLimitError, checkPoAgainstComparison } = require("../utils/quantityLimits");
 const router = express.Router();
 const { pool } = require("../db");
 const multer = require("multer");
@@ -353,8 +354,14 @@ router.post("/", async (req, res) => {
     status,
   } = req.body;
 
+  const client = await pool.connect();
   try {
-    const result = await pool.query(
+    await client.query("BEGIN");
+
+    // All POs made from this vendor comparison together may not exceed its quantities.
+    await checkPoAgainstComparison(client, { comparison_id, items });
+
+    const result = await client.query(
       `INSERT INTO pos (
         project_id, sample_id, comparison_id, company_name, company_subtitle, company_email, company_gst,
         indent_no, indent_date, order_no, po_date, vendor_name, site,
@@ -399,6 +406,7 @@ router.post("/", async (req, res) => {
         status || 'created',
       ]
     );
+    await client.query("COMMIT");
     res.status(201).json(result.rows[0]);
     logActivity({
       action: "created",
@@ -421,8 +429,14 @@ router.post("/", async (req, res) => {
       req.body.user_name || req.body.created_by_name
     );
   } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    if (error instanceof QuantityLimitError) {
+      return res.status(409).json({ error: error.message, code: error.code, details: error.details });
+    }
     console.error("Error creating PO:", error);
     res.status(500).json({ error: error.message });
+  } finally {
+    client.release();
   }
 });
 
@@ -840,8 +854,28 @@ router.put("/:id", async (req, res) => {
     status,
   } = req.body;
 
+  const client = await pool.connect();
   try {
-    const result = await pool.query(
+    await client.query("BEGIN");
+
+    const curRes = await client.query("SELECT comparison_id, items FROM pos WHERE po_id = $1 FOR UPDATE", [id]);
+    if (curRes.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "PO not found" });
+    }
+    const cur = curRes.rows[0];
+    const nextComparisonId = comparison_id || cur.comparison_id;
+    const sameComparison = String(nextComparisonId ?? "") === String(cur.comparison_id ?? "");
+    if (nextComparisonId && (items || !sameComparison)) {
+      await checkPoAgainstComparison(client, {
+        comparison_id: nextComparisonId,
+        items: items || cur.items || [],
+        exclude_po_id: Number(id),
+        same_parent: sameComparison,
+      });
+    }
+
+    const result = await client.query(
       `UPDATE pos SET
         sample_id = COALESCE($1, sample_id),
         comparison_id = COALESCE($2, comparison_id),
@@ -914,9 +948,7 @@ router.put("/:id", async (req, res) => {
       ]
     );
 
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: "PO not found" });
-    }
+    await client.query("COMMIT");
     res.json(result.rows[0]);
 
     logActivity({
@@ -932,8 +964,14 @@ router.put("/:id", async (req, res) => {
 
     logPriceOverridesIfAny(result.rows[0], req.body.user_id, req.body.user_name);
   } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    if (error instanceof QuantityLimitError) {
+      return res.status(409).json({ error: error.message, code: error.code, details: error.details });
+    }
     console.error("Error updating PO:", error);
     res.status(500).json({ error: error.message });
+  } finally {
+    client.release();
   }
 });
 

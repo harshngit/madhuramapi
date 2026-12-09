@@ -7,6 +7,7 @@ const { logActivity, getEntityHistory, attachCreatedUpdatedBy } = require("./das
 const fs = require("fs");
 const { recordMovement } = require("./inventory"); // ← new import
 const { stampInventoryChain } = require("./inventory_trace");
+const { QuantityLimitError, checkDcAgainstPo } = require("../utils/quantityLimits");
 
 
 // Ensure upload directory exists
@@ -110,6 +111,31 @@ await stampInventoryChain(client, inventory_id, dc_id);
     });
   }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HELPER: challan numbers are unique within a project
+// ─────────────────────────────────────────────────────────────────────────────
+// Compared ignoring case and surrounding spaces. The advisory lock makes two saves
+// of the same number at the same moment wait for each other, so both cannot pass.
+const normalizeChallanNumber = (value) => String(value ?? "").trim().toLowerCase();
+
+async function findDuplicateChallan(client, { project_id, challan_number, exclude_dc_id = null }) {
+  const number = normalizeChallanNumber(challan_number);
+  if (!number || !project_id) return null;
+  await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`dc-number:${project_id}:${number}`]);
+  const dup = await client.query(
+    `SELECT dc_id, challan_number FROM delivery_challans
+      WHERE project_id = $1
+        AND LOWER(TRIM(challan_number)) = $2
+        AND ($3::int IS NULL OR dc_id <> $3::int)
+      LIMIT 1`,
+    [project_id, number, exclude_dc_id]
+  );
+  return dup.rows[0] || null;
+}
+
+const duplicateChallanMessage = (challan_number) =>
+  `Challan number "${String(challan_number).trim()}" is already used in this project. Enter a different challan number.`;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // HELPER: bring inventory in line with an edited DC
@@ -373,6 +399,8 @@ router.post("/upload-invoice", upload.single("file"), (req, res) => {
  *         description: Delivery Challan created; items added to inventory
  *       400:
  *         description: Bad request
+ *       409:
+ *         description: The challan number is already used in this project (compared ignoring case and spaces)
  *       500:
  *         description: Server error
  */
@@ -395,6 +423,11 @@ router.post("/", async (req, res) => {
       return res.status(400).json({ error: "project_id, challan_number and items are required" });
     }
 
+    if (await findDuplicateChallan(client, { project_id, challan_number })) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: duplicateChallanMessage(challan_number), code: "duplicate_challan_number" });
+    }
+
     // ── Resolve PO item count for status calc ────────────────────────────────
     let total_po_items = null;
     let resolved_po_id = po_id || null;
@@ -415,6 +448,9 @@ router.post("/", async (req, res) => {
         total_po_items = poRes.rows[0].cnt;
       }
     }
+
+    // All challans of this PO together may not exceed the PO quantities.
+    await checkDcAgainstPo(client, { po_id: resolved_po_id, items });
 
     const total_challan_items = items.length;
     const status = total_po_items !== null && total_po_items === total_challan_items
@@ -474,6 +510,9 @@ router.post("/", async (req, res) => {
     });
   } catch (err) {
     await client.query("ROLLBACK");
+    if (err instanceof QuantityLimitError) {
+      return res.status(409).json({ error: err.message, code: err.code, details: err.details });
+    }
     console.error("Error creating Delivery Challan:", err);
     res.status(500).json({ error: err.message });
   } finally {
@@ -766,7 +805,9 @@ router.get("/:id", async (req, res) => {
  *       404:
  *         description: Not found
  *       409:
- *         description: A quantity was reduced by more than is still in stock (already issued or used); nothing was saved
+ *         description: |
+ *           The new challan number is already used in this project, or a quantity was reduced by
+ *           more than is still in stock (already issued or used). Nothing was saved.
  */
 router.put("/:id", async (req, res) => {
   const { id } = req.params;
@@ -790,8 +831,34 @@ router.put("/:id", async (req, res) => {
     }
 
     const cur = existRes.rows[0];
-    const next_po_id   = po_id   !== undefined ? po_id   : cur.po_id;
+
+    // Only a changed number is checked, so challans that already share a number can still be edited.
+    if (
+      challan_number &&
+      normalizeChallanNumber(challan_number) !== normalizeChallanNumber(cur.challan_number) &&
+      await findDuplicateChallan(client, {
+        project_id: project_id || cur.project_id,
+        challan_number,
+        exclude_dc_id: Number(id),
+      })
+    ) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: duplicateChallanMessage(challan_number), code: "duplicate_challan_number" });
+    }
+
+    const next_po_id   = po_id || cur.po_id;
     const next_items   = items   !== undefined ? items   : cur.items;
+
+    // All challans of the PO together may not exceed the PO quantities.
+    const samePo = String(next_po_id ?? "") === String(cur.po_id ?? "");
+    if (next_po_id && (Array.isArray(items) || !samePo)) {
+      await checkDcAgainstPo(client, {
+        po_id: next_po_id,
+        items: Array.isArray(items) ? items : (cur.items || []),
+        exclude_dc_id: Number(id),
+        same_parent: samePo,
+      });
+    }
 
     let total_po_items = cur.total_po_items;
     if (next_po_id) {
@@ -861,6 +928,9 @@ router.put("/:id", async (req, res) => {
     });
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
+    if (err instanceof QuantityLimitError) {
+      return res.status(409).json({ error: err.message, code: err.code, details: err.details });
+    }
     if (err instanceof InventoryAdjustmentError) {
       return res.status(409).json({ error: err.message });
     }

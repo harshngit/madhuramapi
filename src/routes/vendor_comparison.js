@@ -5,6 +5,7 @@ const multer = require("multer");
 const path = require("path");
 const fs = require("fs");
 const { logActivity, getEntityHistory, attachCreatedUpdatedBy } = require("./dashboard");
+const { QuantityLimitError, checkComparisonAgainstPr } = require("../utils/quantityLimits");
 
 // Ensure upload directory exists
 const uploadDir = path.join(__dirname, "../../uploads/vendor_comparison");
@@ -266,10 +267,17 @@ router.post("/upload", upload.array("files"), (req, res) => {
  *         description: Invalid project_id or pr_no
  */
 router.post("/", async (req, res) => {
+  const client = await pool.connect();
   try {
     const { project_id, pr_no, vendorlist, user_id, user_name } = req.body;
 
-    const result = await pool.query(
+    await client.query("BEGIN");
+    await checkComparisonAgainstPr(client, {
+      pr_id: pr_no,
+      comparison: { approved_vendor: null, pricelist: [], vendorlist: vendorlist || [] },
+    });
+
+    const result = await client.query(
       `INSERT INTO vendor_comparisons (project_id, pr_no, vendorlist)
        VALUES ($1, $2, $3)
        RETURNING *`,
@@ -279,6 +287,7 @@ router.post("/", async (req, res) => {
         JSON.stringify(vendorlist || []),
       ]
     );
+    await client.query("COMMIT");
 
     const vc = result.rows[0];
 
@@ -294,12 +303,17 @@ router.post("/", async (req, res) => {
 
     res.status(201).json(vc);
   } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    if (error instanceof QuantityLimitError)
+      return res.status(409).json({ error: error.message, code: error.code, details: error.details });
     console.error("Error creating vendor comparison:", error);
     if (error.code === "23503" && error.constraint === "vendor_comparisons_pr_no_fkey")
       return res.status(400).json({ error: "Invalid pr_no: no Purchase Requisition with that internal pr_id exists" });
     if (error.code === "23503")
       return res.status(400).json({ error: "Invalid project_id: Project does not exist" });
     res.status(500).json({ error: "Internal Server Error" });
+  } finally {
+    client.release();
   }
 });
 
@@ -521,11 +535,33 @@ router.get("/:id", async (req, res) => {
  *         description: Not found
  */
 router.put("/:id", async (req, res) => {
+  const client = await pool.connect();
   try {
     const { id } = req.params;
     const { pr_no, vendorlist, user_id, user_name } = req.body;
 
-    const result = await pool.query(
+    await client.query("BEGIN");
+    const curRes = await client.query(
+      "SELECT pr_no, approved_vendor, pricelist, vendorlist FROM vendor_comparisons WHERE comparison_id = $1 FOR UPDATE",
+      [id]
+    );
+    if (curRes.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Vendor comparison not found" });
+    }
+    const cur = curRes.rows[0];
+    const nextPrNo = pr_no || cur.pr_no;
+    const samePr = String(nextPrNo) === String(cur.pr_no);
+    if (Array.isArray(vendorlist) || !samePr) {
+      await checkComparisonAgainstPr(client, {
+        pr_id: nextPrNo,
+        comparison: { ...cur, vendorlist: Array.isArray(vendorlist) ? vendorlist : cur.vendorlist },
+        exclude_comparison_id: Number(id),
+        previous_comparison: samePr ? cur : null,
+      });
+    }
+
+    const result = await client.query(
       `UPDATE vendor_comparisons SET
          pr_no = COALESCE($1, pr_no),
          vendorlist = COALESCE($2, vendorlist),
@@ -538,9 +574,7 @@ router.put("/:id", async (req, res) => {
         id
       ]
     );
-
-    if (result.rows.length === 0)
-      return res.status(404).json({ error: "Vendor comparison not found" });
+    await client.query("COMMIT");
 
     const vc = result.rows[0];
 
@@ -557,10 +591,15 @@ router.put("/:id", async (req, res) => {
 
     res.json(vc);
   } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    if (error instanceof QuantityLimitError)
+      return res.status(409).json({ error: error.message, code: error.code, details: error.details });
     console.error("Error updating vendor comparison:", error);
     if (error.code === "23503" && error.constraint === "vendor_comparisons_pr_no_fkey")
       return res.status(400).json({ error: "Invalid pr_no: no Purchase Requisition with that internal pr_id exists" });
     res.status(500).json({ error: "Internal Server Error" });
+  } finally {
+    client.release();
   }
 });
 

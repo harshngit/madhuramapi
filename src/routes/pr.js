@@ -9,6 +9,7 @@ const { generatePrPdf } = require("../utils/pr_pdf");
 const { logActivity, getEntityHistory, attachCreatedUpdatedBy } = require("./dashboard");
 const { generateEmailTemplate, formatCurrency, formatDate } = require("../utils/emailHelper");
 const { recordMovement } = require("./inventory"); // ← stock-out helper
+const { QuantityLimitError, checkPrAgainstSample } = require("../utils/quantityLimits");
 
 const uploadDir = path.join(__dirname, "../../uploads/pr");
 if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
@@ -323,6 +324,9 @@ router.post("/", async (req, res) => {
   try {
     await client.query("BEGIN");
 
+    // All PRs of this sample together may not exceed the sample quantities.
+    await checkPrAgainstSample(client, { project_id, sample_id, items });
+
     const headerRes = await client.query(
       `INSERT INTO purchase_requisitions
          (project_id, sample_id, project_name, pr_number, workorder_no, location,
@@ -392,6 +396,9 @@ router.post("/", async (req, res) => {
     });
   } catch (error) {
     await client.query("ROLLBACK");
+    if (error instanceof QuantityLimitError) {
+      return res.status(409).json({ error: error.message, code: error.code, details: error.details });
+    }
     console.error("Error creating PR:", error.message);
     res.status(400).json({ error: error.message });
   } finally {
@@ -570,6 +577,34 @@ router.put("/:id", async (req, res) => {
   try {
     await client.query("BEGIN");
 
+    // All PRs of the sample together may not exceed the sample quantities.
+    const curRes = await client.query(
+      "SELECT sample_id, project_id FROM purchase_requisitions WHERE pr_id = $1 FOR UPDATE",
+      [id]
+    );
+    if (curRes.rowCount === 0) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "PR not found" });
+    }
+    const cur = curRes.rows[0];
+    const nextSampleId = sample_id !== undefined ? (sample_id || null) : cur.sample_id;
+    const sameSample = String(nextSampleId ?? "") === String(cur.sample_id ?? "");
+    if (nextSampleId && (items !== undefined || !sameSample)) {
+      const itemsToCheck = items !== undefined
+        ? items
+        : (await client.query(
+            "SELECT item_no, material_description, req_qty, issued_qty, quantity FROM purchase_requisition_items WHERE pr_id = $1",
+            [id]
+          )).rows;
+      await checkPrAgainstSample(client, {
+        project_id: cur.project_id,
+        sample_id: nextSampleId,
+        items: itemsToCheck,
+        exclude_pr_id: Number(id),
+        same_parent: sameSample,
+      });
+    }
+
     // Build header update
     const fields = [];
     const vals = [];
@@ -659,6 +694,9 @@ router.put("/:id", async (req, res) => {
     });
   } catch (error) {
     await client.query("ROLLBACK");
+    if (error instanceof QuantityLimitError) {
+      return res.status(409).json({ error: error.message, code: error.code, details: error.details });
+    }
     console.error("Error updating PR:", error.message);
     res.status(400).json({ error: error.message });
   } finally {

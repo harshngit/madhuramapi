@@ -115,6 +115,7 @@ const { logActivity, getEntityHistory, attachCreatedUpdatedBy } = require("./das
  *             properties:
  *               project_id: { type: integer }
  *               pr_no: { type: integer }
+ *               comparison_id: { type: integer, description: "Which comparison of this PR to finalize. A PR can have several; without it the newest one is used." }
  *               approved_vendor:
  *                 type: integer
  *                 description: Link to the chosen vendor (vendors.vendor_id)
@@ -188,17 +189,30 @@ const { logActivity, getEntityHistory, attachCreatedUpdatedBy } = require("./das
  */
 router.post("/", async (req, res) => {
   try {
-    const { project_id, pr_no, approved_vendor, pricelist, upload_document, user_id, user_name } = req.body;
+    const { project_id, pr_no, comparison_id, approved_vendor, pricelist, upload_document, user_id, user_name } = req.body;
 
     if (!project_id || !pr_no)
       return res.status(400).json({ error: "project_id and pr_no are required" });
 
-    const existing = await pool.query(
-      `SELECT comparison_id FROM vendor_comparisons
-        WHERE project_id = $1 AND pr_no = $2
-        ORDER BY created_at DESC LIMIT 1`,
-      [project_id, pr_no]
-    );
+    // One PR can have several comparisons, so finalize the one the caller names.
+    // Without comparison_id, fall back to the newest comparison of that PR.
+    let existing;
+    if (comparison_id) {
+      existing = await pool.query(
+        `SELECT comparison_id FROM vendor_comparisons
+          WHERE comparison_id = $1 AND project_id = $2`,
+        [comparison_id, project_id]
+      );
+      if (existing.rows.length === 0)
+        return res.status(404).json({ error: "Vendor comparison not found for this project" });
+    } else {
+      existing = await pool.query(
+        `SELECT comparison_id FROM vendor_comparisons
+          WHERE project_id = $1 AND pr_no = $2
+          ORDER BY created_at DESC LIMIT 1`,
+        [project_id, pr_no]
+      );
+    }
 
     let result;
     let created = false;
