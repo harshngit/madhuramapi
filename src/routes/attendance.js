@@ -149,7 +149,7 @@ router.post("/upload", upload.single("file"), (req, res) => {
  * @swagger
  * /api/attendance:
  *   post:
- *     summary: Create a new attendance record (check-in)
+ *     summary: Create a new attendance record (check-in). The record is saved as present straight away; no approval is needed.
  *     tags: [Attendance]
  *     requestBody:
  *       required: true
@@ -232,11 +232,13 @@ router.post("/", async (req, res) => {
       }
     }
 
+    // Checking in marks the person present straight away; no approval step.
+    // Admins can still change the status afterwards (PATCH /:id/status).
     const result = await pool.query(
       `INSERT INTO attendance (
         photo_selfie, photo_site, location, latitude, longitude,
         user_name, phone_number, date, day, project_id, user_id, status, remark
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending', $12) RETURNING *`,
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'present', $12) RETURNING *`,
       [photo_selfie, photo_site, location, latitude, longitude,
        user_name, phone_number, date, day, project_id, user_id, remark]
     );
