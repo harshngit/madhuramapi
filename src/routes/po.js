@@ -303,6 +303,9 @@ router.post("/upload", upload.single("file"), (req, res) => {
  *                 type: string
  *               notes:
  *                 type: string
+ *               used_for_mir:
+ *                 type: boolean
+ *                 description: Whether this PO can be picked when creating an MIR. Defaults to true.
  *               status:
  *                 type: string
  *                 default: created
@@ -352,6 +355,7 @@ router.post("/", async (req, res) => {
     payment,
     notes,
     status,
+    used_for_mir,
   } = req.body;
 
   const client = await pool.connect();
@@ -368,8 +372,8 @@ router.post("/", async (req, res) => {
         site_address, contact_person, vendor_address, primary_contact_name, primary_contact_number,
         secondary_contact_number, secondary_contact_name, items, discount,
         discount_amount, after_discount, cgst, cgst_amount, sgst, sgst_amount,
-        total_amount, delivery, payment, notes, status
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33) RETURNING *`,
+        total_amount, delivery, payment, notes, status, used_for_mir
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34) RETURNING *`,
       [
         project_id,
         sample_id || null,
@@ -404,6 +408,7 @@ router.post("/", async (req, res) => {
         payment,
         notes,
         status || 'created',
+        used_for_mir === undefined || used_for_mir === null ? true : used_for_mir === true || used_for_mir === "true",
       ]
     );
     await client.query("COMMIT");
@@ -802,6 +807,9 @@ router.get("/:id", async (req, res) => {
  *                 type: string
  *               notes:
  *                 type: string
+ *               used_for_mir:
+ *                 type: boolean
+ *                 description: Whether this PO can be picked when creating an MIR. Defaults to true.
  *               status:
  *                 type: string
  *               user_id:
@@ -852,6 +860,7 @@ router.put("/:id", async (req, res) => {
     payment,
     notes,
     status,
+    used_for_mir,
   } = req.body;
 
   const client = await pool.connect();
@@ -909,6 +918,7 @@ router.put("/:id", async (req, res) => {
         payment = COALESCE($30, payment),
         notes = COALESCE($31, notes),
         status = COALESCE($32, status),
+        used_for_mir = COALESCE($34, used_for_mir),
         updated_at = CURRENT_TIMESTAMP
       WHERE po_id = $33 RETURNING *`,
       [
@@ -945,6 +955,7 @@ router.put("/:id", async (req, res) => {
         notes,
         status,
         id,
+        used_for_mir === undefined || used_for_mir === null ? null : used_for_mir === true || used_for_mir === "true",
       ]
     );
 
