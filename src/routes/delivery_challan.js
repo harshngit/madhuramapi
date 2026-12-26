@@ -370,6 +370,7 @@ router.post("/upload-invoice", upload.single("file"), (req, res) => {
  *               po_number:        { type: string }
  *               challan_number:   { type: string }
  *               invoice_number:   { type: string, description: "Vendor invoice number for this DC" }
+ *               invoice_date:     { type: string, format: date, nullable: true, description: "Date on the vendor invoice" }
  *               invoice_upload:   { type: string, description: "Invoice file URL — upload via POST /api/dc/upload-invoice first, then pass the returned filePath here" }
  *               items:
  *                 type: array
@@ -412,7 +413,7 @@ router.post("/", async (req, res) => {
     const {
       project_id, project_name, sample_id,
       po_id, po_number,
-      challan_number, invoice_number, invoice_upload, items,
+      challan_number, invoice_number, invoice_date, invoice_upload, items,
       challan_date, work_order_number, order_date,
       auto_sync_inventory = true,   // ← default true; pass false to skip
       user_id, user_name,
@@ -463,8 +464,8 @@ router.post("/", async (req, res) => {
          (project_id, po_id, po_number, challan_number, items, challan_date,
           work_order_number, order_date, total_po_items, total_challan_items,
           status, inventory_synced, inventory_synced_at, sample_id,
-          invoice_number, invoice_upload)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+          invoice_number, invoice_upload, invoice_date)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
        RETURNING *`,
       [
         project_id, resolved_po_id || null, po_number || null,
@@ -474,7 +475,7 @@ router.post("/", async (req, res) => {
         auto_sync_inventory ? true : false,
         auto_sync_inventory ? new Date() : null,
         sample_id || null,
-        invoice_number || null, invoice_upload || null,
+        invoice_number || null, invoice_upload || null, invoice_date || null,
       ]
     );
 
@@ -711,6 +712,7 @@ router.get("/sample/:sampleId", async (req, res) => {
  *                 po_number:            { type: string, nullable: true, example: "PO-2026-001" }
  *                 challan_number:       { type: string, example: "DC-2026-001" }
  *                 invoice_number:       { type: string, nullable: true, example: "INV-2026-0456" }
+ *                 invoice_date:         { type: string, format: date, nullable: true, example: "2026-08-04" }
  *                 invoice_upload:       { type: string, nullable: true, example: "/uploads/dc/invoice-1699999999-123456789.pdf" }
  *                 sample_id:            { type: string, nullable: true, example: "SAMPLE-001" }
  *                 items:
@@ -788,6 +790,7 @@ router.get("/:id", async (req, res) => {
  *               po_number:         { type: string }
  *               challan_number:    { type: string }
  *               invoice_number:    { type: string, description: "Vendor invoice number for this DC" }
+ *               invoice_date:      { type: string, format: date, nullable: true, description: "Date on the vendor invoice; null clears it, leaving it out keeps the current one" }
  *               invoice_upload:    { type: string, description: "Invoice file URL — upload via POST /api/dc/upload-invoice first, then pass the returned filePath here" }
  *               sample_id:         { type: string }
  *               items:             { type: array, items: { type: object } }
@@ -813,7 +816,7 @@ router.put("/:id", async (req, res) => {
   const { id } = req.params;
   const {
     project_id, po_id, po_number, challan_number, sample_id,
-    invoice_number, invoice_upload,
+    invoice_number, invoice_date, invoice_upload,
     items, challan_date, work_order_number, order_date,
   } = req.body;
 
@@ -889,6 +892,7 @@ router.put("/:id", async (req, res) => {
          sample_id           = COALESCE($12, sample_id),
          invoice_number       = COALESCE($13, invoice_number),
          invoice_upload       = COALESCE($14, invoice_upload),
+         invoice_date         = CASE WHEN $16::boolean THEN $17::date ELSE invoice_date END,
          updated_at          = CURRENT_TIMESTAMP
        WHERE dc_id = $15 RETURNING *`,
       [
@@ -897,6 +901,7 @@ router.put("/:id", async (req, res) => {
         challan_date || null, work_order_number || null, order_date || null,
         total_po_items, total_challan_items, status, sample_id || null,
         invoice_number || null, invoice_upload || null, id,
+        invoice_date !== undefined, invoice_date || null,
       ]
     );
     const dc = result.rows[0];

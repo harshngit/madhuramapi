@@ -29,3 +29,4 @@ jobs:
             node src/scripts/apply_billing_schema.js
             node src/scripts/apply_location_schema.js
             node src/scripts/apply_po_mir_flag_schema.js
+            node src/scripts/apply_dc_invoice_date_schema.js
